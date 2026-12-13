@@ -34,11 +34,30 @@ worst-case values (resistor tolerance, minimum LED forward voltage):
 | back-power | With one power domain off, can a signal feed its pins through the ESD diodes? |
 | trace-current | Can each trace carry its net's current (IPC-2221, outer layer)? |
 | part-ratings | Do resistor power/voltage and LED current keep a margin (default 50 %)? |
+| coverage | Does every connected pin have a model, and every part a rating? |
+| assumptions | Is every rating backed by a datasheet or a measurement? (`strict=True` fails instead of warning) |
+
+The MCU total-current check requires a margin (80 % of the limit by default). If the firmware
+guarantees that only some pins are driven, declare it with `mcu_total(..., max_driven=N,
+contract="...")` and verify the firmware in your spec (see Firmware below).
 
 Every rating carries its source. A rating without a source is reported as a warning
 (`assumptions`) until someone checks the datasheet.
 
 It is a DC model. It does not simulate timing, inrush, ESD or signal integrity.
+
+## Firmware
+
+`pcbcheck.firmware` reads pin numbers from firmware and compares them with the copper:
+`python_constants()` loads a MicroPython/CPython module with `machine` stubbed out,
+`c_defines()` reads `#define NAME value` from a C header, and `check_pin_map()` asserts
+that each connector pin shares copper with the MCU pin the firmware uses.
+
+## Not covered yet
+
+Planned, roughly in this order: inrush current, temperature rise (regulator and resistor
+dissipation), decoupling capacitors near IC supply pins, power-up/down sequencing,
+signal integrity. EMI/ESD needs a lab, not a script.
 
 ## Usage
 

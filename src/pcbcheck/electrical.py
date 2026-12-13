@@ -102,19 +102,21 @@ def ipc2221_external_amps(width_mm: float, copper_oz: float, temp_rise_c: float)
 
 
 class Model:
-    def __init__(self, board: Board, derating: float = 0.5):
+    def __init__(self, board: Board, derating: float = 0.5, strict: bool = False):
         self.b = board
         self.derating = derating  # use at most this fraction of a part's rating
+        self.strict = strict  # unverified ratings and unmodelled pins fail instead of warn
         self.pins: dict[str, Pin] = {}  # port id -> model
         self.rails: list[Rail] = []
         self.fixed: dict[int, tuple[float, str]] = {}  # net -> (volts, rail name)
-        self.mcu_limits: dict[str, Rating] = {}
+        self.mcu_limits: dict[str, tuple[Rating, float, int | None, str]] = {}
         self.acks: dict[int, str] = {}
         self.scenarios: list[tuple[str, set[str], set[str]]] = []
         self.r_default: dict = {"tol": None, "power": None, "voltage": None}
         self.r_override: dict[str, dict] = {}
         self.led_default: dict = {"vf_min": 1.6, "vf_max": 2.4, "max_ma": None}
         self.elements: list[Element] = []
+        self.extra_loads: list[tuple[str, Rating, str]] = []
         self._ratings_used: dict[str, Rating] = {}
 
     # ---------- description ----------
@@ -145,11 +147,23 @@ class Model:
         self.rails.append(rail)
         return self
 
+    def load(self, rail: str, max_ma: Rating, what: str = "") -> "Model":
+        """A load on a rail that is not a pin on this board (e.g. the MCU module's own supply current)."""
+        self.extra_loads.append((rail, max_ma, what))
+        return self
+
     def ground(self, which: str, domain: str = "main") -> "Model":
         return self.rail(which, "GND", 0.0, None, domain)
 
-    def mcu_total(self, group: str, max_ma: Rating) -> "Model":
-        self.mcu_limits[group] = max_ma
+    def mcu_total(self, group: str, max_ma: Rating, margin: float = 0.8, max_driven: int | None = None, contract: str = "") -> "Model":
+        """Limit the sum of an MCU's GPIO currents to ``margin`` of ``max_ma``.
+
+        By default every GPIO is assumed to drive at its worst level at the same time. If the
+        firmware guarantees fewer outputs (e.g. it refuses to drive pins when a test fixture is
+        detected), pass ``max_driven`` and describe the guarantee in ``contract``; the check then
+        sums the ``max_driven`` largest currents and reports the contract so it can be verified.
+        """
+        self.mcu_limits[group] = (max_ma, margin, max_driven, contract)
         return self
 
     def resistors(self, tolerance: float | None, power: Rating | None, voltage: Rating | None) -> "Model":
@@ -279,7 +293,6 @@ class Model:
         element_ma: dict[str, float] = {}
 
         # gpio-current (uses worst-case resistor tolerance)
-        group_total: dict[str, float] = {}
         net_current: dict[int, float] = {}
         per_gpio: list[tuple[float, str, Rating | None]] = []
         for p in self.b.ports.values():
@@ -289,8 +302,6 @@ class Model:
             i = max(self._source_current(p.net, v, element_ma) for v in (0.0, m.drive_v))
             net_current[p.net] = max(net_current.get(p.net, 0.0), i)
             per_gpio.append((i, p.label, m.max_ma))
-            if m.group:
-                group_total[m.group] = group_total.get(m.group, 0.0) + i
         for i, label, limit in per_gpio:
             if limit:
                 self._use(limit, "GPIO current limit (mA)")
@@ -301,12 +312,23 @@ class Model:
             ok = all(not lim or x <= lim.value for x, _, lim in per_gpio)
             if ok:
                 r.check(True, f"{name} / gpio-current", f"{len(per_gpio)} connected GPIOs, highest worst-case {i:.2f} mA at {label}" + (f" (limit {limit.value} mA)" if limit else ""))
-        for group, limit in self.mcu_limits.items():
+        per_group: dict[str, list[float]] = {}
+        for p in self.b.ports.values():
+            m = self.pins.get(p.id)
+            if m and m.kind == GPIO and len(self.b.net_members(p.net)) >= 2:
+                per_group.setdefault(m.group, []).append(max(self._source_current(p.net, v) for v in (0.0, m.drive_v)))
+        for group, (limit, margin, max_driven, contract) in self.mcu_limits.items():
             self._use(limit, f"{group} total GPIO current (mA)")
-            total = group_total.get(group, 0.0)
-            r.check(total <= limit.value, f"{name} / gpio-current", f"{group}: all GPIOs at worst case together {total:.2f} mA (limit {limit.value} mA)")
-            if 0.8 * limit.value < total <= limit.value:
-                r.warn(f"{name} / gpio-current", f"{group}: {total:.1f} mA is {total / limit.value:.0%} of the limit if firmware drives every pin at once")
+            currents = sorted(per_group.get(group, []), reverse=True)
+            everything = sum(currents)
+            total = everything if max_driven is None else sum(currents[:max_driven])
+            allowed = limit.value * margin
+            how = "all GPIOs at their worst level together" if max_driven is None else f"at most {max_driven} GPIOs driven ({contract or 'no contract given'})"
+            r.check(total <= allowed, f"{name} / gpio-current",
+                    f"{group}: {how}: {total:.1f} mA, allowed {allowed:.0f} mA ({margin:.0%} of {limit.value} mA)")
+            if max_driven is not None and everything > allowed:
+                r.warn(f"{name} / gpio-current",
+                       f"{group}: without the firmware contract it would be {everything:.1f} mA ({everything / limit.value:.0%} of the limit); keep the contract verified")
 
         # power-budget
         for rail in self.rails:
@@ -320,6 +342,10 @@ class Model:
                         self._use(m.max_ma, f"{p.label} supply current (mA)")
                         load += m.max_ma.value
                 net_current[net] = max(net_current.get(net, 0.0), load)
+            for rail_name, rating, what in self.extra_loads:
+                if rail_name == rail.name:
+                    self._use(rating, what or f"load on {rail_name} (mA)")
+                    load += rating.value
             if rail.capacity_ma:
                 self._use(rail.capacity_ma, f"{rail.name} rail capacity (mA)")
                 r.check(load <= rail.capacity_ma.value, f"{name} / power-budget",
@@ -458,9 +484,29 @@ class Model:
                 parts.append(f"LED current at {worst_led[0]:.0%} ({worst_led[1]})")
             r.check(True, f"{name} / part-ratings", f"{n_ok} parts within {self.derating:.0%} of their ratings: " + ", ".join(parts))
 
-        for what, rating in sorted(self._ratings_used.items()):
-            if not rating.source:
-                r.warn(f"{name} / assumptions", f"{rating.name or what} is not backed by a datasheet; verify it")
+        # coverage: every pin that touches another pin needs a model (or belongs to a modelled resistor/LED)
+        element_parts = {e.name for e in self.elements}
+        unmodelled = sorted(p.label for p in self.b.ports.values()
+                            if p.id not in self.pins and p.component not in element_parts and len(self.b.net_members(p.net)) >= 2)
+        unknown_parts = sorted(c.name for c in self.b.components.values()
+                               if c.ftype not in ("simple_resistor", "simple_led")
+                               and not any(p.id in self.pins for p in self.b.ports.values() if p.component == c.name))
+        msg = "every connected pin has an electrical model"
+        if unmodelled or unknown_parts:
+            msg = f"no electrical model for pins {unmodelled[:6]}" + (f" and parts {unknown_parts[:6]}" if unknown_parts else "")
+        if (unmodelled or unknown_parts) and not self.strict:
+            r.warn(f"{name} / coverage", msg)
+        else:
+            r.check(not (unmodelled or unknown_parts), f"{name} / coverage", msg)
+
+        unverified = sorted({rating.name or what for what, rating in self._ratings_used.items() if not rating.source})
+        for what in unverified:
+            if self.strict:
+                r.check(False, f"{name} / assumptions", f"{what} is not backed by a datasheet or a measurement")
+            else:
+                r.warn(f"{name} / assumptions", f"{what} is not backed by a datasheet or a measurement; verify it")
+        if not unverified:
+            r.check(True, f"{name} / assumptions", f"all {len(self._ratings_used)} ratings used have a source")
 
     def _boot_level(self, net: int) -> tuple[str, str]:
         if net in self.fixed:

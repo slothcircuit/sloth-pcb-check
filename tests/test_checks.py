@@ -15,7 +15,8 @@ from fixtures import Builder  # noqa: E402
 
 from pcbcheck import (  # noqa: E402
     GPIO, INPUT, JLCPCB_2LAYER, OUTPUT, POWER_IN, Model, Pin, Rating, Report,
-    check_connectivity, check_manufacturing, check_snapshot, ipc2221_external_amps,
+    bits, c_defines, check_connectivity, check_manufacturing, check_pin_map, check_snapshot,
+    ipc2221_external_amps, python_constants,
 )
 from pcbcheck.geometry import segment_distance  # noqa: E402
 
@@ -201,6 +202,78 @@ class Electrical(unittest.TestCase):
         m.rail("U1.3V3", "3V3", 3.3, Rating(300))  # no source
         r = self.run_model(m)
         self.assertIn("WARN", levels(r, "assumptions"))
+
+
+class Margins(unittest.TestCase):
+    def run_model(self, m):
+        r = Report()
+        m.check(r)
+        return r
+
+    def test_total_needs_margin(self):
+        m = model(mcu_board(1000).build())  # 3.33 mA worst case
+        m.mcu_total("mcu", Rating(4.0, SRC))  # 83 % of the limit, over the default 80 %
+        r = self.run_model(m)
+        self.assertTrue(any(x.level == "FAIL" and "allowed" in x.message for x in r.results))
+
+    def test_firmware_contract(self):
+        m = model(mcu_board(1000).build())
+        m.mcu_total("mcu", Rating(4.0, SRC), max_driven=0, contract="firmware never drives this pin")
+        r = self.run_model(m)
+        self.assertFalse([x for x in r.results if x.level == "FAIL" and "gpio-current" in x.section])
+        self.assertIn("WARN", levels(r, "gpio-current"))  # reminds that the contract carries the margin
+
+
+class Unverified(unittest.TestCase):
+    def test_strict_fails_on_assumptions(self):
+        m = model(mcu_board().build())
+        m.strict = True
+        m.rail("U1.3V3", "3V3", 3.3, Rating(300))
+        r = Report()
+        m.check(r)
+        self.assertIn("FAIL", levels(r, "assumptions"))
+
+    def test_all_sourced(self):
+        r = Report()
+        model(mcu_board().build()).check(r)
+        self.assertEqual(levels(r, "assumptions"), ["OK"])
+
+    def test_coverage(self):
+        b = mcu_board()
+        b.component("J1", {"X": (10, 0)}).net("sig", "U1.GP0", "R1.pin1", "J1.X").trace((0, 0), (10, 0))
+        r = Report()
+        model(b.build()).check(r)
+        self.assertIn("WARN", levels(r, "coverage"))
+        m = model(b.build())
+        m.strict = True
+        r = Report()
+        m.check(r)
+        self.assertIn("FAIL", levels(r, "coverage"))
+
+
+class Firmware(unittest.TestCase):
+    def test_c_defines(self):
+        with tempfile.TemporaryDirectory() as d:
+            h = Path(d) / "pins.h"
+            h.write_text("#define PIN_RD 27\n#define PIN_CS (28u) // ROM\n#define AD_MASK 0xFFFF\n#define NAME \"x\"\n")
+            self.assertEqual(c_defines(h), {"PIN_RD": 27, "PIN_CS": 28, "AD_MASK": 0xFFFF})
+
+    def test_python_constants_with_stubs(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "fw.py"
+            f.write_text("from machine import Pin, mem32\nRD = 1 << 27\nMAP = {4: 27}\nMAP.update({5: 28})\n")
+            g = python_constants(f)
+            self.assertEqual((g["RD"], g["MAP"]), (1 << 27, {4: 27, 5: 28}))
+            self.assertEqual(bits(g["RD"]), [27])
+
+    def test_pin_map(self):
+        b = mcu_board().build()
+        r = Report()
+        check_pin_map(b, r, {"R1.pin1": "U1.GP0"})
+        self.assertEqual(levels(r, "firmware"), ["OK"])
+        r = Report()
+        check_pin_map(b, r, {"R1.pin1": "U1.3V3"})
+        self.assertEqual(levels(r, "firmware"), ["FAIL"])
 
 
 class Snapshot(unittest.TestCase):
