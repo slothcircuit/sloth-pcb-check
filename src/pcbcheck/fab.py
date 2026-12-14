@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 
 from .board import Board
-from .geometry import Copper, gap, point_in_polygon
+from .geometry import Copper, gap, near_pairs, point_in_polygon
 from .report import Report
 
 
@@ -76,20 +76,22 @@ def check_manufacturing(b: Board, rules: FabRules, r: Report, clearance_warn: fl
     if drills:
         r.check(max(drills) <= rules.max_drill, sec, f"largest drill {max(drills):.2f} mm (max {rules.max_drill})")
 
-    # copper-to-copper between different copper nets
+    # copper-to-copper between different copper nets (only shapes closer than ``reach`` can matter)
+    reach = max(rules.clearance, clearance_warn or 0.0) + 0.5
     worst, where = math.inf, ""
-    for i in range(len(b.copper)):
-        for j in range(i + 1, len(b.copper)):
-            a, c = b.copper[i], b.copper[j]
-            if b.copper_net[i] == b.copper_net[j] or not (set(a.layers) & set(c.layers)):
-                continue
-            g = gap(a, c)
-            if g < worst:
-                worst, where = g, f"{a.desc} / {c.desc}"
-    if where:
+    for i, j in near_pairs(b.copper, reach):
+        a, c = b.copper[i], b.copper[j]
+        if b.copper_net[i] == b.copper_net[j] or not (set(a.layers) & set(c.layers)):
+            continue
+        g = gap(a, c)
+        if g < worst:
+            worst, where = g, f"{a.desc} / {c.desc}"
+    if worst <= reach:
         r.check(worst >= rules.clearance, sec, f"smallest copper gap between different nets {worst:.3f} mm at {where} (min {rules.clearance})")
         if clearance_warn is not None and rules.clearance <= worst < clearance_warn:
             r.warn(sec, f"copper gap {worst:.3f} mm passes but is below {clearance_warn} mm; widen it on the next revision")
+    elif len(set(b.copper_net)) > 1:
+        r.check(True, sec, f"no copper of different nets within {reach:.2f} mm of each other")
 
     # drill-to-drill
     centers = [(c.center, c.drill, c.kind) for c in vias + holes] + [((x, y), d, "npth") for x, y, d in b.npth]

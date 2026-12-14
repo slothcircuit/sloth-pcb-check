@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import random
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -14,11 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import Builder  # noqa: E402
 
 from pcbcheck import (  # noqa: E402
-    GPIO, INPUT, JLCPCB_2LAYER, OUTPUT, POWER_IN, Model, Pin, Rating, Report,
-    bits, c_defines, check_connectivity, check_manufacturing, check_pin_map, check_snapshot,
+    GPIO, INPUT, JLCPCB_2LAYER, OUTPUT, POWER_IN, Board, Model, Pin, Rating, Report,
+    bits, c_defines, check_connectivity, check_gerber_zip, check_manufacturing, check_pin_map, check_snapshot,
     ipc2221_external_amps, python_constants,
 )
-from pcbcheck.geometry import segment_distance  # noqa: E402
+from pcbcheck.geometry import Copper, gap, near_pairs, segment_distance  # noqa: E402
 
 SRC = "test datasheet"
 MCU_PIN = Pin(GPIO, v_max=3.6, v_max_off=3.63, drive_v=3.3, max_ma=Rating(4.0, SRC), reset="pulldown", group="mcu")
@@ -52,7 +54,7 @@ class Connectivity(unittest.TestCase):
     def test_good(self):
         r = Report()
         check_connectivity(mcu_board().build(), r)
-        self.assertEqual(levels(r, "connectivity"), ["OK", "OK"])
+        self.assertEqual(levels(r, "connectivity"), ["OK"] * 4)
 
     def test_short(self):
         b = mcu_board()
@@ -214,11 +216,19 @@ class Electrical(unittest.TestCase):
         r = self.run_model(model(b.build()))
         self.assertFalse(self.fails(r, "gpio-current"))
 
-    def test_assumption_is_warned(self):
+    def test_assumption_fails_by_default(self):
         m = model(mcu_board().build())
         m.rail("U1.3V3", "3V3", 3.3, Rating(300))  # no source
         r = self.run_model(m)
-        self.assertIn("WARN", levels(r, "assumptions"))
+        self.assertIn("FAIL", levels(r, "assumptions"))
+
+    def test_lenient_mode_warns(self):
+        m = model(mcu_board().build())
+        m.strict = False
+        m.rail("U1.3V3", "3V3", 3.3, Rating(300))
+        r = self.run_model(m)
+        self.assertEqual(levels(r, "assumptions"), ["WARN"])
+        self.assertIn("WARN", levels(r, "strict"))  # the report says strict mode is off
 
 
 class Margins(unittest.TestCase):
@@ -242,10 +252,20 @@ class Margins(unittest.TestCase):
 
 
 class Unverified(unittest.TestCase):
-    def test_strict_fails_on_assumptions(self):
+    def test_accepted_assumption_warns_with_reason(self):
         m = model(mcu_board().build())
-        m.strict = True
-        m.rail("U1.3V3", "3V3", 3.3, Rating(300))
+        cap = Rating(300)
+        m.rail("U1.3V3", "3V3", 3.3, cap).accept_assumption(cap, "boards ordered on it; measure first")
+        r = Report()
+        m.check(r)
+        self.assertEqual(levels(r, "assumptions"), ["WARN"])
+        self.assertTrue(any("measure first" in x.message for x in r.results))
+        with self.assertRaises(ValueError):
+            m.accept_assumption(cap, "")
+
+    def test_accepting_one_does_not_accept_others(self):
+        m = model(mcu_board().build())
+        m.rail("U1.3V3", "3V3", 3.3, Rating(300)).accept_assumption(Rating(301), "another value")
         r = Report()
         m.check(r)
         self.assertIn("FAIL", levels(r, "assumptions"))
@@ -260,12 +280,12 @@ class Unverified(unittest.TestCase):
         b.component("J1", {"X": (10, 0)}).net("sig", "U1.GP0", "R1.pin1", "J1.X").trace((0, 0), (10, 0))
         r = Report()
         model(b.build()).check(r)
-        self.assertIn("WARN", levels(r, "coverage"))
+        self.assertIn("FAIL", levels(r, "coverage"))
         m = model(b.build())
-        m.strict = True
+        m.strict = False
         r = Report()
         m.check(r)
-        self.assertIn("FAIL", levels(r, "coverage"))
+        self.assertIn("WARN", levels(r, "coverage"))
 
 
 class Firmware(unittest.TestCase):
@@ -275,13 +295,41 @@ class Firmware(unittest.TestCase):
             h.write_text("#define PIN_RD 27\n#define PIN_CS (28u) // ROM\n#define AD_MASK 0xFFFF\n#define NAME \"x\"\n")
             self.assertEqual(c_defines(h), {"PIN_RD": 27, "PIN_CS": 28, "AD_MASK": 0xFFFF})
 
-    def test_python_constants_with_stubs(self):
+    def constants(self, source: str):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "fw.py"
-            f.write_text("from machine import Pin, mem32\nRD = 1 << 27\nMAP = {4: 27}\nMAP.update({5: 28})\n")
-            g = python_constants(f)
-            self.assertEqual((g["RD"], g["MAP"]), (1 << 27, {4: 27, 5: 28}))
-            self.assertEqual(bits(g["RD"]), [27])
+            f.write_text(source)
+            return python_constants(f), Path(d)
+
+    def test_python_constants(self):
+        g, _ = self.constants("from machine import Pin, mem32\nRD = 1 << 27\nMAP = {4: 27}\nMAP.update({5: 28})\n"
+                              "MAP.update({6 + i: i for i in range(2)})\nV1 = False\nCS = 28 if V1 else 29\n"
+                              "if V1:\n    PINS = [1]\nelse:\n    PINS = list(range(3)) + [CS]\n")
+        self.assertEqual((g["RD"], g["MAP"], g["CS"], g["PINS"]), (1 << 27, {4: 27, 5: 28, 6: 0, 7: 1}, 29, [0, 1, 2, 29]))
+        self.assertEqual(bits(g["RD"]), [27])
+
+    def test_python_constants_never_runs_code(self):
+        g, d = self.constants("import os\nopen('touched', 'w').write('x')\n"
+                              "def f():\n    return 1\nX = f()\nY = 2\nraise SystemExit(3)\nZ = 4\n")
+        self.assertFalse((d / "touched").exists())
+        self.assertEqual((g["Y"], g["Z"]), (2, 4))
+        for name in ("X", "os", "f"):
+            with self.assertRaises(KeyError):
+                g[name]
+
+    def test_python_constants_unknown_branch(self):
+        # the test depends on the hardware: keep only what both branches agree on
+        g, _ = self.constants("import os\nif 'RP2350' in os.uname().machine:\n    A, B = 1, 5\nelse:\n    A, B = 2, 5\n")
+        self.assertEqual(g["B"], 5)
+        with self.assertRaises(KeyError):
+            g["A"]
+
+    def test_python_constants_size_limits(self):
+        g, _ = self.constants("BIG = 1 << 10**9\nLONG = [0] * 10**9\nOK = 3\n")
+        self.assertEqual(g["OK"], 3)
+        for name in ("BIG", "LONG"):
+            with self.assertRaises(KeyError):
+                g[name]
 
     def test_pin_map(self):
         b = mcu_board().build()
@@ -291,6 +339,218 @@ class Firmware(unittest.TestCase):
         r = Report()
         check_pin_map(b, r, {"R1.pin1": "U1.3V3"})
         self.assertEqual(levels(r, "firmware"), ["FAIL"])
+
+
+class UnconnectedPins(unittest.TestCase):
+    def test_pin_without_copper_fails(self):
+        b = mcu_board()
+        b.component("J1", {"A": (10, 0)}).net("sig", "U1.GP0", "R1.pin1", "J1.A")
+        b.els = [e for e in b.els if not (e["type"] == "pcb_smtpad" and e["x"] == 10)]  # J1.A loses its pad
+        board = b.build()
+        self.assertEqual([p.label for p in board.bare], ["J1.A"])
+        r = Report()
+        check_connectivity(board, r)
+        self.assertTrue(any(x.level == "FAIL" and "J1.A" in x.message for x in r.results))
+
+    def test_pins_without_copper_are_not_connected_to_each_other(self):
+        b = Builder()
+        b.component("U1", {"A": (-10, 0), "B": (-10, 5)})
+        b.els = [e for e in b.els if e["type"] != "pcb_smtpad"]
+        board = b.build()
+        self.assertEqual(board.connected("U1.A"), {"U1.A"})
+        self.assertNotEqual(board.port("U1.A").net, board.port("U1.B").net)
+
+    def test_pin_not_placed_fails(self):
+        b = mcu_board()
+        b.component("J1", {"A": (10, 0)}).net("sig", "U1.GP0", "R1.pin1", "J1.A")
+        b.els = [e for e in b.els if not (e["type"] in ("pcb_smtpad", "pcb_port") and e.get("x") == 10)]
+        board = b.build()
+        r = Report()
+        check_connectivity(board, r)
+        self.assertTrue(any(x.level == "FAIL" and "placed" in x.message for x in r.results))
+
+    def test_spare_pin_may_be_bare(self):
+        b = mcu_board()
+        b.component("J1", {"A": (10, 0)}).net("sig", "U1.GP0", "R1.pin1", "J1.A")
+        b.els = [e for e in b.els if not (e["type"] == "pcb_smtpad" and e["x"] == 10)]
+        r = Report()
+        check_connectivity(b.build(), r, spare=lambda p: p.label == "J1.A")
+        self.assertNotIn("FAIL", levels(r, "connectivity"))
+
+
+class Shapes(unittest.TestCase):
+    def pad(self, **kw):
+        b = Builder()
+        b.component("U1", {"A": (0, 0)})
+        pad = next(e for e in b.els if e["type"] == "pcb_smtpad")
+        pad.update(kw)
+        return b
+
+    def test_round_pill_rotated_polygon_pads_connect(self):
+        for kw in ({"shape": "circle", "radius": 0.5}, {"shape": "pill", "width": 2.0, "height": 1.0, "radius": 0.5},
+                   {"shape": "rotated_rect", "ccw_rotation": 45}, {"shape": "rect", "ccw_rotation": 90},
+                   {"shape": "polygon", "points": [{"x": -0.5, "y": -0.5}, {"x": 0.5, "y": -0.5}, {"x": 0, "y": 0.5}]}):
+            b = self.pad(**kw)
+            b.component("U2", {"A": (5, 0)}).net("n", "U1.A", "U2.A").trace((0, 0), (5, 0))
+            r = Report()
+            check_connectivity(b.build(), r)
+            self.assertNotIn("FAIL", levels(r, "connectivity"), kw)
+
+    def test_quarter_turn_keeps_rect_points(self):
+        b = self.pad(ccw_rotation=90, width=2.0, height=1.0).build()
+        xs = sorted({round(p[0], 6) for p in b.copper[0].poly})
+        self.assertEqual(xs, [-0.5, 0.5])  # 2 x 1 turned a quarter = 1 wide
+
+    def test_unknown_pad_shape_is_an_error(self):
+        with self.assertRaises(ValueError) as e:
+            self.pad(shape="hexagon").build()
+        self.assertIn("hexagon", str(e.exception))
+
+    def test_unknown_element_type_is_an_error(self):
+        b = mcu_board()
+        b.els.append({"type": "pcb_copper_pour", "layer": "top"})
+        with self.assertRaises(ValueError) as e:
+            b.build()
+        self.assertIn("pcb_copper_pour", str(e.exception))
+        Board.from_elements(b.els, "x", ignore_types={"pcb_copper_pour"})  # the caller vouches for it
+
+    def test_non_copper_types_are_fine(self):
+        b = mcu_board()
+        b.els += [{"type": "pcb_silkscreen_text", "text": "hi"}, {"type": "pcb_courtyard_rect"},
+                  {"type": "pcb_trace_error", "message": "x"}, {"type": "pcb_component"}]
+        b.build()
+
+    def test_layer_change_without_via_is_an_error(self):
+        b = mcu_board()
+        b.els.append({"type": "pcb_trace", "pcb_trace_id": "t9", "route": [
+            {"route_type": "wire", "x": 0, "y": 0, "width": 0.25, "layer": "top"},
+            {"route_type": "wire", "x": 5, "y": 0, "width": 0.25, "layer": "bottom"}]})
+        with self.assertRaises(ValueError):
+            b.build()
+
+    def test_route_via_needs_a_pcb_via(self):
+        route = [{"route_type": "wire", "x": 0, "y": 0, "width": 0.25, "layer": "top"},
+                 {"route_type": "via", "x": 5, "y": 0, "from_layer": "top", "to_layer": "bottom"},
+                 {"route_type": "wire", "x": 5, "y": 0, "width": 0.25, "layer": "bottom"}]
+        b = mcu_board()
+        b.els.append({"type": "pcb_trace", "pcb_trace_id": "t9", "route": route})
+        with self.assertRaises(ValueError):
+            b.build()
+        b.via(5, 0)
+        b.build()
+
+    def test_unknown_route_type_is_an_error(self):
+        b = mcu_board()
+        b.els.append({"type": "pcb_trace", "pcb_trace_id": "t9", "route": [
+            {"route_type": "wire", "x": 0, "y": 0, "width": 0.25, "layer": "top"},
+            {"route_type": "arc", "x": 5, "y": 0, "width": 0.25, "layer": "top"}]})
+        with self.assertRaises(ValueError):
+            b.build()
+
+
+class NearPairs(unittest.TestCase):
+    def test_same_as_all_pairs(self):
+        rng = random.Random(1)
+        shapes = []
+        for _ in range(300):
+            x, y = rng.uniform(-20, 20), rng.uniform(-20, 20)
+            if rng.random() < 0.5:
+                shapes.append(Copper("trace", ("top",), [((x, y), (x + rng.uniform(-8, 8), y + rng.uniform(-8, 8)))], 0.1))
+            else:
+                shapes.append(Copper("via", ("top",), [((x, y), (x, y))], rng.uniform(0.1, 1.0)))
+        for margin in (1e-6, 0.65):
+            brute = {(i, j) for i in range(len(shapes)) for j in range(i + 1, len(shapes)) if gap(shapes[i], shapes[j]) <= margin}
+            fast = {(i, j) for i, j in near_pairs(shapes, margin) if gap(shapes[i], shapes[j]) <= margin}
+            self.assertEqual(brute, fast)
+
+
+def write_gerbers(board: Board, path: Path, move_first_pad: float = 0.0, extra_copper: bool = False):
+    """A minimal RS-274X / Excellon export of a test board, independent of pcbcheck's reader."""
+    def coord(v):
+        return f"{round(v * 1e6):d}"
+
+    layers = {}
+    for layer, fname in (("top", "F_Cu.gbr"), ("bottom", "B_Cu.gbr")):
+        aps, body = {}, []
+
+        def ap(spec):
+            if spec not in aps:
+                aps[spec] = 10 + len(aps)
+            return aps[spec]
+        moved = False
+        for c in board.copper:
+            if layer not in c.layers:
+                continue
+            if c.poly:
+                xs, ys = [p[0] for p in c.poly], [p[1] for p in c.poly]
+                dx = move_first_pad if not moved else 0.0
+                moved = True
+                body += [f"D{ap(f'R,{max(xs) - min(xs):.6f}X{max(ys) - min(ys):.6f}')}*",
+                         f"X{coord((min(xs) + max(xs)) / 2 + dx)}Y{coord((min(ys) + max(ys)) / 2)}D03*"]
+            else:
+                (p, q), = c.segs
+                body.append(f"D{ap(f'C,{c.r * 2:.6f}')}*")
+                if p == q:
+                    body.append(f"X{coord(p[0])}Y{coord(p[1])}D03*")
+                else:
+                    body += [f"X{coord(p[0])}Y{coord(p[1])}D02*", f"X{coord(q[0])}Y{coord(q[1])}D01*"]
+        if extra_copper and layer == "top":
+            body += [f"D{ap('C,0.500000')}*", "X15000000Y10000000D03*"]
+        head = ["%FSLAX46Y46*%", "%MOMM*%", "G01*", "%LPD*%"] + [f"%ADD{n}{spec}*%" for spec, n in aps.items()]
+        layers[fname] = "\n".join(head + body + ["M02*"])
+    n = len(board.outline)
+    edge = ["%FSLAX46Y46*%", "%MOMM*%", "%ADD10C,0.050000*%", "D10*",
+            f"X{coord(board.outline[0][0])}Y{coord(board.outline[0][1])}D02*"]
+    edge += [f"X{coord(board.outline[(i + 1) % n][0])}Y{coord(board.outline[(i + 1) % n][1])}D01*" for i in range(n)]
+    layers["Edge_Cuts.gbr"] = "\n".join(edge + ["M02*"])
+    drills = [c for c in board.copper if c.kind in ("via", "hole")]
+    tools = sorted({c.drill for c in drills})
+    drl = ["M48", "METRIC"] + [f"T{10 + i}C{d:.6f}" for i, d in enumerate(tools)] + ["%", "G90", "G05"]
+    for i, d in enumerate(tools):
+        drl.append(f"T{10 + i}")
+        drl += [f"X{c.center[0]:.4f}Y{c.center[1]:.4f}" for c in drills if c.drill == d]
+    layers["drill.drl"] = "\n".join(drl + ["M30"])
+    with zipfile.ZipFile(path, "w") as z:
+        for f in ("F_Mask.gbr", "B_Mask.gbr"):
+            z.writestr(f, "M02*")
+        for f, text in layers.items():
+            z.writestr(f, text)
+
+
+class Gerbers(unittest.TestCase):
+    def board(self):
+        b = mcu_board()
+        b.via(5, 0).trace((0, 0), (5, 0))
+        b.trace((5, 0), (5, 5), layer="bottom")
+        return b.build()
+
+    def run_zip(self, **kw):
+        board = self.board()
+        with tempfile.TemporaryDirectory() as d:
+            z = Path(d) / "g.zip"
+            write_gerbers(board, z, **kw)
+            r = Report()
+            check_gerber_zip("t", z, JLCPCB_2LAYER, r, board=board)
+            return r
+
+    def test_matching_zip_passes(self):
+        r = self.run_zip()
+        self.assertNotIn("FAIL", levels(r, "gerbers"), [x.message for x in r.results if x.level == "FAIL"])
+        self.assertTrue(any("F_Cu.gbr copper" in x.message for x in r.results))
+
+    def test_moved_pad_fails(self):
+        r = self.run_zip(move_first_pad=0.05)
+        fails = [x.message for x in r.results if x.level == "FAIL"]
+        self.assertTrue(any("F_Cu.gbr" in m and "not in the gerber" in m for m in fails), fails)
+
+    def test_extra_copper_fails(self):
+        fails = [x.message for x in self.run_zip(extra_copper=True).results if x.level == "FAIL"]
+        self.assertTrue(any("not on the board" in m for m in fails), fails)
+
+    def test_arc_is_not_skipped(self):
+        from pcbcheck.gerber import parse_gerber
+        g = parse_gerber("%FSLAX46Y46*%%MOMM*%%ADD10C,0.25*%D10*X0Y0D02*G02*X1000000Y0I500000J0D01*M02*")
+        self.assertTrue(g.unsupported)
 
 
 class Snapshot(unittest.TestCase):

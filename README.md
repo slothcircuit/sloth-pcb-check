@@ -9,13 +9,26 @@ tscircuit already runs its own design checks. This tool does not trust them: it 
 | Check | What it catches |
 | --- | --- |
 | **fab** | trace width, copper gaps, via and drill sizes, annular rings, hole spacing, copper near the board edge or unplated holes — against a fab's published minimums (JLCPCB 2-layer included) |
-| **connectivity** | shorts (two intended nets touching) and opens (one intended net split), using the copper, not the netlist |
+| **connectivity** | shorts (two intended nets touching), opens (one intended net split), and pins of a net that have no copper or are not placed at all, using the copper, not the netlist |
 | **netlist expectations** | your own table of what each pin must connect to, written independently of the design file |
 | **electrical** | a DC worst-case model of the board, see below |
 | **snapshot** | the board no longer matches what you ordered (copper, drills, outline, BOM values) |
-| **gerbers** | the fabrication zip has its layers, assembly files and sane drill sizes |
+| **gerbers** | the fabrication zip has its layers and assembly files, and (with `board=`) its copper, drills and outline match the board object by object |
 
 Python 3.10+, standard library only.
+
+**Fail-closed loading.** `Board.load` raises on anything it cannot read instead of skipping it:
+an unknown pad or hole shape, a route point that is not a wire or a via, a layer change with no
+via, or an element type it does not know (`pcb_copper_pour`, `pcb_cutout`...). Pass
+`ignore_types=` only for types you know carry no copper. Supported shapes: rect (any rotation),
+circle, pill, polygon pads; circle, oval/pill and rect-pad plated holes; round unplated holes.
+Pins without copper each get their own (negative) net, so they never look connected to each other.
+
+**Gerbers are read back.** `check_gerber_zip(..., board=b)` parses `F_Cu`/`B_Cu` (RS-274X:
+circle/rect/obround apertures, tscircuit's pill and rounded-rect macros, regions), the Excellon
+drill files and `Edge_Cuts`, and pairs every pad, via, hole, trace segment, drill hit and outline
+edge with the board within 0.002 mm. Anything missing, extra, or unreadable (arcs, clear polarity,
+step-repeat, unknown macros) fails.
 
 ## Electrical model
 
@@ -41,15 +54,28 @@ The MCU total-current check requires a margin (80 % of the limit by default). If
 guarantees that only some pins are driven, declare it with `mcu_total(..., max_driven=N,
 contract="...")` and verify the firmware in your spec (see Firmware below).
 
-Every rating carries its source. A rating without a source is reported as a warning
-(`assumptions`) until someone checks the datasheet.
+Every rating carries its source. **Strict by default**: a rating without a source, or a connected
+pin without a model, fails. To keep going on a value you have not verified yet, waive that one
+rating with a reason — it then shows as a warning carrying the reason:
+
+```python
+cap = Rating(300, "", "regulator capacity (mA)")
+m.accept_assumption(cap, "boards already ordered on this value; measure before the next order")
+```
+
+Leave the waivers out in a release check (`--release` in your spec) so every assumption has to be
+resolved. `Model(board, strict=False)` turns every such failure into a warning, for sketching a model.
 
 It is a DC model. It does not simulate timing, inrush, ESD or signal integrity.
 
 ## Firmware
 
 `pcbcheck.firmware` reads pin numbers from firmware and compares them with the copper:
-`python_constants()` loads a MicroPython/CPython module with `machine` stubbed out,
+`python_constants()` computes a MicroPython/CPython module's constants from its syntax tree
+**without running it** (literals, arithmetic, dicts/lists/comprehensions, `range`/`len`/`sorted`...,
+`d.update(...)`, and `if` on known values; when an `if` depends on the hardware, only names both
+branches agree on are kept). Imports, functions and loops never execute; asking for a name they
+bind raises `KeyError` with the reason.
 `c_defines()` reads `#define NAME value` from a C header, and `check_pin_map()` asserts
 that each connector pin shares copper with the MCU pin the firmware uses.
 
@@ -57,7 +83,11 @@ that each connector pin shares copper with the MCU pin the firmware uses.
 
 Planned, roughly in this order: inrush current, temperature rise (regulator and resistor
 dissipation), decoupling capacitors near IC supply pins, power-up/down sequencing,
-signal integrity. EMI/ESD needs a lab, not a script.
+signal integrity. ESD and transient response need a lab (or a circuit simulator with
+models of the parts), not a geometry script.
+
+Copper comparisons use a uniform grid, so only nearby shapes are compared (roughly linear
+in the number of shapes instead of quadratic).
 
 ## Usage
 

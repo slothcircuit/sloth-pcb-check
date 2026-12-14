@@ -20,10 +20,17 @@ def check_connectivity(b: Board, r: Report, spare: Callable[[Port], bool] = lamb
     by_copper: dict[int, set[str]] = {}
     by_intended: dict[str, set[int]] = {}
     for p in b.ports.values():
-        if p.net < 0:
-            continue
         by_copper.setdefault(p.net, set()).add(p.intended)
         by_intended.setdefault(p.intended, set()).add(p.net)
+
+    # Pins the source wants connected but that have no copper, or no place on the board at all
+    members = {k: len(v) for k, v in by_intended.items()}
+    for p in b.unplaced:
+        members[p.intended] = members.get(p.intended, 0) + 1
+    bare = sorted(p.label for p in b.bare if members[p.intended] > 1 and not spare(p))
+    r.check(not bare, sec, "every pin in a net has copper" + (f"; no pad or trace: {bare[:6]}" if bare else ""))
+    unplaced = sorted(p.label for p in b.unplaced if members[p.intended] > 1 and not spare(p))
+    r.check(not unplaced, sec, "every pin in a net is placed on the board" + (f"; missing: {unplaced[:6]}" if unplaced else ""))
 
     shorts = [sorted(q.label for q in b.net_members(net)) for net, nets in by_copper.items() if len(nets) > 1]
     r.check(not shorts, sec, "no shorts between different nets" + (f"; shorted: {[s[:8] for s in shorts[:3]]}" if shorts else ""))

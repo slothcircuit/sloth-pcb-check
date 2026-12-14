@@ -18,6 +18,8 @@ part-ratings           resistor power/voltage and LED current keep a margin
 =====================  ==========================================================
 
 The model is DC and worst-case. It does not simulate timing, inrush or ESD.
+
+Strict by default: a rating without a source, or a connected pin without a model, fails.
 """
 
 from __future__ import annotations
@@ -102,10 +104,13 @@ def ipc2221_external_amps(width_mm: float, copper_oz: float, temp_rise_c: float)
 
 
 class Model:
-    def __init__(self, board: Board, derating: float = 0.5, strict: bool = False):
+    def __init__(self, board: Board, derating: float = 0.5, strict: bool = True):
         self.b = board
         self.derating = derating  # use at most this fraction of a part's rating
-        self.strict = strict  # unverified ratings and unmodelled pins fail instead of warn
+        # Unverified ratings and unmodelled pins fail. strict=False turns both into warnings
+        # (for sketching a model); accept_assumption() waives one rating, with a reason.
+        self.strict = strict
+        self.accepted: dict[Rating, str] = {}
         self.pins: dict[str, Pin] = {}  # port id -> model
         self.rails: list[Rail] = []
         self.fixed: dict[int, tuple[float, str]] = {}  # net -> (volts, rail name)
@@ -117,7 +122,7 @@ class Model:
         self.led_default: dict = {"vf_min": 1.6, "vf_max": 2.4, "max_ma": None}
         self.elements: list[Element] = []
         self.extra_loads: list[tuple[str, Rating, str]] = []
-        self._ratings_used: dict[str, Rating] = {}
+        self._ratings_used: dict[Rating, str] = {}  # rating -> what it limits
 
     # ---------- description ----------
 
@@ -181,6 +186,15 @@ class Model:
     def ack_shared_bus(self, label: str, reason: str) -> "Model":
         """A GPIO shares a net with an external driver on purpose (e.g. a data bus)."""
         self.acks[self.b.port(label).net] = reason
+        return self
+
+    def accept_assumption(self, rating: Rating, reason: str) -> "Model":
+        """Let one sourceless rating pass strict mode as a warning that carries ``reason``
+        (e.g. "boards already ordered on this value; measure before the next order").
+        Leave the call out in a release check so every assumption must be resolved."""
+        if not reason:
+            raise ValueError("accept_assumption needs a reason")
+        self.accepted[rating] = reason
         return self
 
     def power_scenario(self, name: str, off: Iterable[str], on: Iterable[str]) -> "Model":
@@ -285,7 +299,7 @@ class Model:
 
     def _use(self, rating: Rating | None, what: str):
         if rating is not None:
-            self._ratings_used.setdefault(f"{what}: {rating.value} ({rating.source or 'assumed'})", rating)
+            self._ratings_used.setdefault(rating, rating.name or what)
 
     def check(self, r: Report, copper_oz: float = 1.0, temp_rise_c: float = 10.0):
         self._build_elements()
@@ -499,14 +513,18 @@ class Model:
         else:
             r.check(not (unmodelled or unknown_parts), f"{name} / coverage", msg)
 
-        unverified = sorted({rating.name or what for what, rating in self._ratings_used.items() if not rating.source})
-        for what in unverified:
-            if self.strict:
-                r.check(False, f"{name} / assumptions", f"{what} is not backed by a datasheet or a measurement")
+        unverified = sorted(((what, rating) for rating, what in self._ratings_used.items() if not rating.source), key=lambda x: x[0])
+        for what, rating in unverified:
+            if rating in self.accepted:
+                r.warn(f"{name} / assumptions", f"{what} is not backed by a datasheet or a measurement; accepted for now: {self.accepted[rating]}")
+            elif self.strict:
+                r.check(False, f"{name} / assumptions", f"{what} is not backed by a datasheet or a measurement (add a source, or accept_assumption() with a reason)")
             else:
                 r.warn(f"{name} / assumptions", f"{what} is not backed by a datasheet or a measurement; verify it")
         if not unverified:
             r.check(True, f"{name} / assumptions", f"all {len(self._ratings_used)} ratings used have a source")
+        if not self.strict:
+            r.warn(f"{name} / strict", "strict mode is off: unverified ratings and unmodelled pins only warn")
 
     def _boot_level(self, net: int) -> tuple[str, str]:
         if net in self.fixed:

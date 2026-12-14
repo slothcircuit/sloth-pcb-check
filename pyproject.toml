@@ -1,6 +1,6 @@
 [project]
 name = "sloth-pcb-check"
-version = "0.2.1"
+version = "0.3.0"
 description = "Independent safety checks for tscircuit boards: fab rules, copper connectivity, DC electrical model, order snapshot"
 readme = "README.md"
 license = { text = "MIT" }

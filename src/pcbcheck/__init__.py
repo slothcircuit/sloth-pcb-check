@@ -27,7 +27,7 @@ from .gerber import check_gerber_zip
 from .report import Report
 from .snapshot import check_snapshot, fingerprint
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "Board", "Port", "Report", "Model", "Pin", "Rating", "FabRules", "JLCPCB_2LAYER",
