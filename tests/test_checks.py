@@ -84,6 +84,23 @@ class Fab(unittest.TestCase):
         self.assertTrue(any("narrowest trace" in m for m in msgs))
         self.assertTrue(any("copper gap" in m for m in msgs))
 
+    def test_via_standard_size(self):
+        b = mcu_board()
+        b.via(5, 0).trace((0, 0), (5, 0))  # 0.3 / 0.6 mm on the sig net
+        r = Report()
+        check_manufacturing(b.build(), JLCPCB_2LAYER, r, clearance_warn=None)
+        self.assertNotIn("FAIL", levels(r, "fab"))
+
+    def test_via_below_standard_process(self):
+        # tscircuit's default via (0.2 / 0.3 mm) is buildable only as a paid extra at JLCPCB
+        b = mcu_board()
+        b.via(5, 0, drill=0.2, diameter=0.3).trace((0, 0), (5, 0))
+        r = Report()
+        check_manufacturing(b.build(), JLCPCB_2LAYER, r, clearance_warn=None)
+        msgs = [x.message for x in r.results if x.level == "FAIL"]
+        self.assertTrue(any("smallest via drill" in m for m in msgs))
+        self.assertTrue(any("smallest via diameter" in m for m in msgs))
+
     def test_copper_outside(self):
         b = mcu_board()
         b.trace((0, 0), (25, 0))  # board is 40 wide: x = 25 is outside

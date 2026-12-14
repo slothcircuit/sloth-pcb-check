@@ -52,5 +52,10 @@ class Builder:
             {"route_type": "wire", "x": x, "y": y, "width": width, "layer": layer} for x, y in points]})
         return self
 
+    def via(self, x, y, drill=0.3, diameter=0.6):
+        self.els.append({"type": "pcb_via", "pcb_via_id": self._id("v"), "x": x, "y": y,
+                         "hole_diameter": drill, "outer_diameter": diameter, "layers": ["top", "bottom"]})
+        return self
+
     def build(self, name="test") -> Board:
         return Board.from_elements(self.els, name)

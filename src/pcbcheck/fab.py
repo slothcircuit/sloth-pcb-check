@@ -26,13 +26,16 @@ class FabRules:
     source: str = ""
 
 
-# https://jlcpcb.com/capabilities/pcb-capabilities (checked 2026-12-13), 1-2 layer, 1 oz copper
+# https://jlcpcb.com/capabilities/pcb-capabilities (checked 2026-12-13), 1-2 layer, 1 oz copper.
+# Vias use the standard-process minimums, not the absolute ones (0.15 / 0.25 mm): JLCPCB's review
+# (2026-12) asks for a 0.3 mm drill / 0.4 mm pad on a conventional 2-layer board, and charges for a
+# mandatory 4-wire Kelvin test below 0.2 / 0.45 mm. 0.3 / 0.45 mm meets both.
 JLCPCB_2LAYER = FabRules(
     name="JLCPCB 2-layer",
     trace_width=0.10,
     clearance=0.10,
-    via_drill=0.15,
-    via_diameter=0.25,
+    via_drill=0.30,
+    via_diameter=0.45,
     pth_annular_ring=0.18,
     via_hole_gap=0.20,
     hole_gap=0.45,
