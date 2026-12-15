@@ -285,7 +285,10 @@ class Model:
         return total
 
     def _possible_voltages(self, net: int) -> set[float]:
-        """Every DC level a net can be pushed to: rails, drivers, and resistive pulls to those."""
+        """Every DC level a net can be pushed to: rails, drivers, and resistive pulls to those.
+        A rail holds its own voltage: a pull-up from the rail to a GPIO does not drag the rail down."""
+        if net in self.fixed:
+            return {self.fixed[net][0]}
         vs = set(self._terminal_voltages(net))
         for step, ends in self._paths(net):
             if all(e.kind == "R" for e, _ in step):

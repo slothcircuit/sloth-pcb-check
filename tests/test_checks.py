@@ -171,6 +171,23 @@ class Electrical(unittest.TestCase):
         m.pin("J1.IN", Pin(INPUT, v_max=3.6))
         self.assertTrue(self.fails(self.run_model(m), "voltage"))
 
+    def test_pull_up_does_not_drag_the_rail(self):
+        # 3V3 -> R1 -> GP0 (a WR-style pull-up): the GPIO may drive low, but VDD on the rail stays 3.3 V
+        b = Builder()
+        b.component("U1", {"3V3": (-10, 5), "GP0": (-10, 0), "GND": (-10, -5)})
+        b.component("J1", {"VDD": (10, 5), "WR": (10, 0)})
+        b.resistor("R1", 4700, (0, 5), (0, 0))
+        b.net("v", "U1.3V3", "R1.pin1", "J1.VDD").net("wr", "U1.GP0", "R1.pin2", "J1.WR")
+        b.trace((-10, 5), (10, 5)).trace((-10, 0), (10, 0))
+        m = Model(b.build())
+        m.rail("U1.3V3", "3V3", 3.3, Rating(300, SRC)).ground("U1.GND").pin("U1.GP0", MCU_PIN)
+        m.resistors(0.01, Rating(0.1, SRC), Rating(75, SRC))
+        m.pin("J1.VDD", Pin(POWER_IN, v_max=3.6, max_ma=Rating(10, SRC), v_op=(2.7, 3.6)))
+        m.pin("J1.WR", Pin(INPUT, v_max=3.6, safe_level="high"))
+        r = self.run_model(m)
+        self.assertFalse(self.fails(r, "voltage"), r.results)
+        self.assertFalse(self.fails(r, "boot-state"), r.results)
+
     def test_contention_gpio_to_rail(self):
         b = mcu_board()
         b.trace((-10, 0), (-10, 5))  # GP0 straight to 3V3
