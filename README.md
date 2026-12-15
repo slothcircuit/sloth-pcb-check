@@ -128,7 +128,7 @@ Pin this repository to a commit, so a change here never silently changes your re
 ```yaml
 - uses: actions/checkout@v4
   with:
-    repository: yuki5155/sloth-pcb-check
+    repository: slothcircuit/sloth-pcb-check
     ref: <commit sha>
     path: .pcbcheck
 - run: PCBCHECK_PATH=.pcbcheck/src python3 tests/spec.py
