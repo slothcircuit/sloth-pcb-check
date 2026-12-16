@@ -586,6 +586,39 @@ class Snapshot(unittest.TestCase):
             self.assertEqual(levels(r, "snapshot"), ["FAIL"])
             self.assertIn("a", json.loads(path.read_text()))
 
+    def test_pending_change_only_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ordered.json"
+            check_snapshot([mcu_board().build("a")], path, Report(), update=True)
+            moved = mcu_board()
+            moved.trace((-10, 0), (0, 1))
+            r = Report()
+            check_snapshot([moved.build("a")], path, r, pending={"a": "v2.1 changes"})
+            self.assertEqual(levels(r, "snapshot"), ["WARN"])
+            self.assertIn("v2.1 changes", r.results[-1].message)
+
+    def test_stale_or_unknown_pending_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ordered.json"
+            board = mcu_board().build("a")
+            check_snapshot([board], path, Report(), update=True)
+            r = Report()
+            check_snapshot([board], path, r, pending={"a": "old", "ghost": "typo"})
+            msgs = [x.message for x in r.results if x.level == "WARN"]
+            self.assertEqual(r.count("FAIL"), 0)
+            self.assertTrue(any("remove it from the pending list" in m for m in msgs), msgs)
+            self.assertTrue(any("no board with this name" in m for m in msgs), msgs)
+
+    def test_pending_does_not_hide_other_boards(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ordered.json"
+            check_snapshot([mcu_board().build("a"), mcu_board().build("b")], path, Report(), update=True)
+            moved = mcu_board()
+            moved.trace((-10, 0), (0, 1))
+            r = Report()
+            check_snapshot([moved.build("a"), moved.build("b")], path, r, pending={"a": "planned"})
+            self.assertEqual([x.level for x in r.results if x.section == "b / snapshot"], ["FAIL"])
+
 
 if __name__ == "__main__":
     unittest.main()

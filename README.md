@@ -12,7 +12,7 @@ tscircuit already runs its own design checks. This tool does not trust them: it 
 | **connectivity** | shorts (two intended nets touching), opens (one intended net split), and pins of a net that have no copper or are not placed at all, using the copper, not the netlist |
 | **netlist expectations** | your own table of what each pin must connect to, written independently of the design file |
 | **electrical** | a DC worst-case model of the board, see below |
-| **snapshot** | the board no longer matches what you ordered (copper, drills, outline, BOM values) |
+| **snapshot** | the board no longer matches what you ordered (copper, drills, outline, BOM values). Boards listed in `pending` (changed on purpose, waiting for the next order) only warn; a stale pending entry warns too |
 | **gerbers** | the fabrication zip has its layers and assembly files, and (with `board=`) its copper, drills and outline match the board object by object |
 
 Python 3.10+, standard library only.
@@ -115,6 +115,8 @@ m.pin("J1.WR", Pin(INPUT, v_max=3.6, safe_level="high"))
 m.check(r)
 
 check_snapshot([b], "ordered.json", r, update="--update-snapshot" in sys.argv)
+# a board changed on purpose and waiting for the next order: warn instead of fail
+# check_snapshot([b], "ordered.json", r, pending={"main": "v2.1: WR moved to GP30"})
 r.print()
 r.exit()
 ```
